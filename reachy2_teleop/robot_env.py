@@ -28,9 +28,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional, Sequence, Tuple
-
 import cv2
 import numpy as np
+import grpc
+
+from .camera_stream import camera_pb2, camera_pb2_grpc
 
 from .robot_interface import IKError, RobotInterface, RobotSnapshot
 from .safety import SafetyConfig
@@ -136,8 +138,12 @@ class _CameraWorker:
         self._stat_n = 0  # profiling: frames fetched / time spent fetching since the last pop_stats()
         self._stat_fetch_s = 0.0
         self._post_warned = False
+        self._started_at: Optional[float] = None
+        self._last_fresh: Optional[float] = None  # monotonic time of the last frame with new content
+        self._probe: Optional[np.ndarray] = None  # subsampled first image of the last frame, to spot repeats
 
     def start(self) -> None:
+        self._started_at = time.monotonic()
         for t in self._threads:
             t.start()
 
@@ -164,6 +170,22 @@ class _CameraWorker:
             out.append(img)
         return (*out, frames[-1])
 
+    def _is_repeat(self, frames: tuple) -> bool:
+        """True when the first image of ``frames`` is pixel-identical to the previous one (a frozen source that
+        keeps re-sending its last buffer). Compares a 1/16 subsample, so it costs next to nothing."""
+        img = frames[0] if frames else None
+        if not isinstance(img, np.ndarray):
+            return False
+        probe = img[::16, ::16]
+        same = self._probe is not None and self._probe.shape == probe.shape and np.array_equal(self._probe, probe)
+        self._probe = probe.copy()
+        return same
+
+    def seconds_since_fresh(self) -> float:
+        """Seconds since the last frame with a newer timestamp and different pixels (since start if none yet)."""
+        ref = self._last_fresh if self._last_fresh is not None else self._started_at
+        return 0.0 if ref is None else time.monotonic() - ref
+
     def _loop(self, index: int) -> None:
         if index and self.period > 0:
             self._stop_evt.wait(index * self.period)  # stagger the pollers so their requests interleave
@@ -178,6 +200,7 @@ class _CameraWorker:
                 frames = None
             if frames is not None:
                 try:
+                    
                     frames = self._postprocess(frames)
                 except Exception as e:  # noqa: BLE001
                     if not self._post_warned:
@@ -191,6 +214,8 @@ class _CameraWorker:
                 except (TypeError, ValueError):
                     ts = self._last_ts
                 with self._lock:
+                    if ts > self._last_ts and not self._is_repeat(frames):
+                        self._last_fresh = time.monotonic()
                     if ts >= self._last_ts:
                         self._frames = frames
                         self._seq += 1
@@ -217,6 +242,47 @@ class _CameraWorker:
         self._stop_evt.set()
 
 
+class _GrpcStreamFetch:
+    """Fetch callable for :class:`_CameraWorker` that reads a server-streaming ``StreamFrames`` RPC.
+
+    Each call blocks on the next message of the stream, so the worker's own thread consumes the stream
+    (no separate reader thread, and every frame is delivered once). The stream is (re)opened lazily: after an
+    error the iterator is dropped, the worker backs off and the next call reconnects. :meth:`close` cancels
+    the call so a worker blocked in ``next()`` wakes up and can exit."""
+
+    def __init__(self, address: str, device_index: int = 0, jpeg_quality: int = 80) -> None:
+        self._channel = grpc.insecure_channel(address)
+        self._stub = camera_pb2_grpc.CameraServiceStub(self._channel)
+        self._request = camera_pb2.StreamRequest(device_index=device_index, jpeg_quality=jpeg_quality)
+        self._call = None
+        self._closed = False
+
+    def __call__(self) -> Optional[Tuple[np.ndarray, int]]:
+        if self._closed:
+            return None
+        if self._call is None:
+            self._call = self._stub.StreamFrames(self._request)
+        try:
+            msg = next(self._call)
+        except Exception:
+            self._call = None  # stream ended or failed: reconnect on the next call
+            if self._closed:
+                return None  # cancelled by close(): not an acquisition error
+            raise
+        # image_data is JPEG-encoded: decode it into an HxWx3 BGR image
+        img = cv2.imdecode(np.frombuffer(msg.image_data, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        return img, int(msg.timestamp_ns) or time.time_ns()
+
+    def close(self) -> None:
+        self._closed = True
+        call, self._call = self._call, None
+        if call is not None:
+            call.cancel()
+        self._channel.close()
+
+
 class _ImmediateResult:
     """Future look-alike that runs the call on ``result()``: local IK is Python code, so solving it in a worker
     thread only adds GIL hand-offs."""
@@ -240,8 +306,10 @@ class Reachy2Env:
         torso_fit: Optional[str] = "crop",
         camera_fetchers: int = 1,
         frame_size: Optional[Tuple[int, int]] = None,
+        wrist_camera_address: str = "reachy2.cels.anl.gov:50052",
     ) -> None:
-        """``cameras``: which sources to acquire in the background: 'head' (stereo) and/or 'torso' (mono).
+        """``cameras``: which sources to acquire in the background: 'head' (stereo), 'torso' (mono) and/or
+        'wrist' (mono, gRPC stream from ``wrist_camera_address``).
         ``torso_fit``: bring the (16:9) torso camera to the 4:3 of the eyes and of the headset texture: "crop"
         (centre, same pixel scale as the eyes), "pad" (black bars), or None (raw).
         ``camera_fetchers``: requests kept in flight per source (see :class:`_CameraWorker`).
@@ -252,11 +320,13 @@ class Reachy2Env:
         self.dt = 1.0 / self.control_rate_hz
         self.dry_run = dry_run
         self.camera_fps = camera_fps
-        self.camera_sources = tuple(c for c in cameras if c in ("head", "torso"))
+        self.camera_sources = tuple(c for c in cameras if c in ("head", "torso", "wrist"))
         self.torso_fit = torso_fit
         self.camera_fetchers = camera_fetchers
         self.frame_size = frame_size
         self._cams: Dict[str, _CameraWorker] = {}
+        self.wrist_camera_address = wrist_camera_address
+        self._wrist_fetch: Optional[_GrpcStreamFetch] = None
 
         self._cmd_pose: Dict[str, Optional[np.ndarray]] = {s: None for s in SIDES}  # Cartesian slew state
         self._cmd_joints: Dict[str, Optional[np.ndarray]] = {s: None for s in SIDES}
@@ -291,13 +361,21 @@ class Reachy2Env:
                 continue
             if name == "torso" and not self.robot.has_torso_camera:
                 continue
-            worker = _CameraWorker(name, fetchers[name], self.camera_fps, fetchers=self.camera_fetchers, output_size=self.frame_size)
+            if name == "wrist":
+                # the server pushes frames at its own rate: one blocking reader, no pacing (fps=0)
+                self._wrist_fetch = _GrpcStreamFetch(self.wrist_camera_address)
+                worker = _CameraWorker(name, self._wrist_fetch, 0.0, fetchers=1, output_size=self.frame_size)
+            else:
+                worker = _CameraWorker(name, fetchers[name], self.camera_fps, fetchers=self.camera_fetchers, output_size=self.frame_size)
             worker.start()
             self._cams[name] = worker
 
     def stop(self) -> None:
         for worker in self._cams.values():
             worker.stop()
+        if self._wrist_fetch is not None:
+            self._wrist_fetch.close()  # unblocks the wrist worker waiting on the stream
+            self._wrist_fetch = None
         for worker in self._cams.values():
             worker.join(timeout=2.0)
         self._cams = {}
@@ -312,6 +390,12 @@ class Reachy2Env:
         if worker is None:
             return None, 0
         return worker.get()
+
+    def camera_frozen_s(self, source: str) -> Optional[float]:
+        """Seconds since ``source`` last delivered a new frame (newer timestamp and different pixels), or None
+        when that source is not being acquired."""
+        worker = self._cams.get(source)
+        return None if worker is None else worker.seconds_since_fresh()
 
     @property
     def active_cameras(self) -> Tuple[str, ...]:
