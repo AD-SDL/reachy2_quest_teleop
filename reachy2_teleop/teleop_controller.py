@@ -597,8 +597,15 @@ class QuestTeleopController:
         self._say(f"DISCARDED ({had} frames)", ORANGE, 2.0)
 
     # ------------------------------------------------------------------ overlay for the headset
-    def render_overlay(self, frames, snap: Optional[RobotSnapshot] = None, extra_lines: Optional[List[str]] = None):
-        """``frames``: (left, right) for stereo, (img, None) for mono, or None. Returns [left, right] or one image."""
+    def render_overlay(
+        self,
+        frames,
+        snap: Optional[RobotSnapshot] = None,
+        extra_lines: Optional[List[str]] = None,
+        warnings: Optional[List[str]] = None,
+    ):
+        """``frames``: (left, right) for stereo, (img, None) for mono, or None. Returns [left, right] or one image.
+        ``warnings``: lines shown in red under the status line (e.g. a frozen camera)."""
         W, H = self.overlay_size
         if frames is None or frames[0] is None:
             imgs = [np.zeros((H, W, 3), dtype=np.uint8) for _ in range(2)]
@@ -634,7 +641,7 @@ class QuestTeleopController:
                             c = GREEN if st.within[s] else RED
                             cv2.line(img, (u - 9, v - 9), (u + 9, v + 9), c, 2, cv2.LINE_AA)
                             cv2.line(img, (u - 9, v + 9), (u + 9, v - 9), c, 2, cv2.LINE_AA)
-            self._draw_text(img, now, extra_lines, dx)
+            self._draw_text(img, now, extra_lines, dx, warnings)
         return imgs if len(imgs) == 2 else imgs[0]
 
     def _hud_shifts(self) -> Tuple[int, int]:
@@ -656,7 +663,9 @@ class QuestTeleopController:
                 log.info("HUD text drawn at %.2f m (stereo shift %d px per eye at %d px wide)", self.hud_depth_m, half, self.overlay_size[0])
         return self._hud_shift
 
-    def _draw_text(self, img: np.ndarray, now: float, extra_lines: Optional[List[str]], dx: int = 0) -> None:
+    def _draw_text(
+        self, img: np.ndarray, now: float, extra_lines: Optional[List[str]], dx: int = 0, warnings: Optional[List[str]] = None
+    ) -> None:
         """HUD inside a central safe area (the headset shows the frame edge to edge, and its edges are hard to read),
         shifted horizontally by ``dx`` so that the two eyes see it at a depth (see :meth:`_hud_shifts`)."""
         st = self.status
@@ -730,6 +739,11 @@ class QuestTeleopController:
         put(f"{arms_txt}   head {'ON' if st.head_tracking else 'OFF'}   view {st.display_camera}   scale {self.calib.scale:.2f}{base_txt}{rec_txt}", y, GREY, 0.42, 1)
         if self.recorder is not None and st.recording:
             cv2.circle(img, (x1 - 10 + dx, y - 6), 6, RED, -1, cv2.LINE_AA)
+
+        # persistent warnings (frozen camera, ...), right under the status line
+        for line in warnings or ():
+            y += 24
+            put(line, y, RED, 0.55, 2)
 
         # transient message, just below the centre
         if now < st.message_until and st.message:

@@ -138,8 +138,12 @@ class _CameraWorker:
         self._stat_n = 0  # profiling: frames fetched / time spent fetching since the last pop_stats()
         self._stat_fetch_s = 0.0
         self._post_warned = False
+        self._started_at: Optional[float] = None
+        self._last_fresh: Optional[float] = None  # monotonic time of the last frame with new content
+        self._probe: Optional[np.ndarray] = None  # subsampled first image of the last frame, to spot repeats
 
     def start(self) -> None:
+        self._started_at = time.monotonic()
         for t in self._threads:
             t.start()
 
@@ -165,6 +169,22 @@ class _CameraWorker:
                     img = np.ascontiguousarray(img)
             out.append(img)
         return (*out, frames[-1])
+
+    def _is_repeat(self, frames: tuple) -> bool:
+        """True when the first image of ``frames`` is pixel-identical to the previous one (a frozen source that
+        keeps re-sending its last buffer). Compares a 1/16 subsample, so it costs next to nothing."""
+        img = frames[0] if frames else None
+        if not isinstance(img, np.ndarray):
+            return False
+        probe = img[::16, ::16]
+        same = self._probe is not None and self._probe.shape == probe.shape and np.array_equal(self._probe, probe)
+        self._probe = probe.copy()
+        return same
+
+    def seconds_since_fresh(self) -> float:
+        """Seconds since the last frame with a newer timestamp and different pixels (since start if none yet)."""
+        ref = self._last_fresh if self._last_fresh is not None else self._started_at
+        return 0.0 if ref is None else time.monotonic() - ref
 
     def _loop(self, index: int) -> None:
         if index and self.period > 0:
@@ -194,6 +214,8 @@ class _CameraWorker:
                 except (TypeError, ValueError):
                     ts = self._last_ts
                 with self._lock:
+                    if ts > self._last_ts and not self._is_repeat(frames):
+                        self._last_fresh = time.monotonic()
                     if ts >= self._last_ts:
                         self._frames = frames
                         self._seq += 1
@@ -368,6 +390,12 @@ class Reachy2Env:
         if worker is None:
             return None, 0
         return worker.get()
+
+    def camera_frozen_s(self, source: str) -> Optional[float]:
+        """Seconds since ``source`` last delivered a new frame (newer timestamp and different pixels), or None
+        when that source is not being acquired."""
+        worker = self._cams.get(source)
+        return None if worker is None else worker.seconds_since_fresh()
 
     @property
     def active_cameras(self) -> Tuple[str, ...]:

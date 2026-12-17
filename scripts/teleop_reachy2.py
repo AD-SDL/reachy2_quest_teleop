@@ -97,6 +97,7 @@ def parse_args() -> argparse.Namespace:
     g = p.add_argument_group("cameras / headset")
     g.add_argument("--cameras", default="head,torso", help="camera sources to acquire (and record): comma list of head,torso,wrist")
     g.add_argument("--wrist-camera-address", default="reachy2.cels.anl.gov:50052", help="host:port of the wrist camera's gRPC stream (used when --cameras includes wrist)")
+    g.add_argument("--camera-freeze-timeout", type=float, default=1.0, help="seconds without a new wrist camera frame before it is reported frozen (terminal + headset)")
     g.add_argument("--torso-fit", choices=["crop", "pad", "none"], default="crop", help="bring the 16:9 torso camera to 4:3 for the headset and the dataset (default crop: centre, same scale as the eyes)")
     g.add_argument("--display-camera", choices=["head", "torso", "auto"], default="auto", help="what the headset shows; auto = torso cam while head tracking is off. 'torso' also keeps head tracking OFF for the whole run (the operator cannot see through the head cameras, so the head must not follow the headset)")
     g.add_argument("--no-quest", action="store_true", help="run without a headset (idle poses; for smoke tests)")
@@ -403,6 +404,7 @@ def main() -> int:
     iters = 0
     loop_i = 0  # never reset: selects the control steps that are recorded (--record-every)
     slow_warned = False
+    wrist_frozen = False
     if pinning is not None:
         cpu_affinity.pin_control_now(pinning)  # all worker threads exist now: the control thread takes the fast cores
     if recorder is not None:
@@ -439,6 +441,16 @@ def main() -> int:
             head_frames, _ = env.get_frames("head")
             torso_frame, _ = env.get_frames("torso")
             wrist_frame, _ = env.get_frames("wrist")
+            wrist_age = env.camera_frozen_s("wrist")
+            hud_warnings = []
+            if wrist_age is not None and wrist_age > args.camera_freeze_timeout:
+                if not wrist_frozen:
+                    log.warning("WRIST CAMERA FROZEN: no new frame for %.1f s (%s)", wrist_age, args.wrist_camera_address)
+                wrist_frozen = True
+                hud_warnings.append(f"WRIST CAMERA FROZEN ({wrist_age:.0f} s)")
+            elif wrist_frozen:
+                wrist_frozen = False
+                log.warning("wrist camera recovered")
             prof.stage("frames")
 
             loop_i += 1
@@ -464,7 +476,7 @@ def main() -> int:
             extra = None
             if args.debug and step_times:
                 extra = [f"step {1000*step_times[-1]:.1f} ms  late {1000*lateness[-1]:.1f} ms  age {age*1000:.0f} ms"]
-            frames_out.publish(controller.render_overlay(fr, snap, extra_lines=extra))
+            frames_out.publish(controller.render_overlay(fr, snap, extra_lines=extra, warnings=hud_warnings))
             prof.stage("hud")
             prof.end_iteration()
 
@@ -495,6 +507,8 @@ def main() -> int:
                     msg += " | SAVING"
                 if link is not None:
                     msg += f" | poses {link.stats['poses_received']} frames {link.stats['video_frames_sent']}"
+                if wrist_frozen:
+                    msg += f" | WRIST CAM FROZEN {wrist_age:.0f} s"
                 if st.message and time.monotonic() < st.message_until:
                     msg += f" | {st.message}"
                 log.info(msg)
