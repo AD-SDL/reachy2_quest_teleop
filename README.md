@@ -75,7 +75,7 @@ view (hold the Oculus button).
     --instruction "pick up the cup"
 
 # add the wrist camera (a gRPC stream served by https://github.com/AD-SDL/grpc_camera_publisher)
-.venv/bin/python scripts/teleop_reachy2.py --host 10.0.42.100 --dataset-name reachy2_pick \
+.venv/bin/python scripts/teleop_reachy2.py --host 10.0.42.100 --dataset-name wrist_test \
     --cameras head,torso,wrist --wrist-camera-address reachy2.cels.anl.gov:50052
 
 # rehearsal without a robot
